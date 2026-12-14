@@ -1,30 +1,43 @@
 const express = require('express');
 const { exec } = require('child_process');
 const fs = require('fs');
-const path = require('path');
-const THREE = require('three');
-const program = require('commander');
-const Canvas = require('canvas');
-const { Blob, FileReader } = require('vblob');
+const { createCanvas } = require('canvas');
+
+// three.js and its GLTFExporter are ES modules, so they are loaded with import().
+// Both come from the same 'three' instance.
+const threeReady = Promise.all([
+  import('three'),
+  import('three/addons/exporters/GLTFExporter.js'),
+]).then(([THREE, { GLTFExporter }]) => ({ THREE, GLTFExporter }));
+
+// Minimal FileReader for GLTFExporter, built on Node's own Blob.
+class FileReader {
+  readAsArrayBuffer(blob) {
+    blob.arrayBuffer().then((buffer) => {
+      this.result = buffer;
+      if (this.onloadend) this.onloadend();
+    });
+  }
+
+  readAsDataURL(blob) {
+    blob.arrayBuffer().then((buffer) => {
+      const type = blob.type || 'application/octet-stream';
+      this.result = `data:${type};base64,${Buffer.from(buffer).toString('base64')}`;
+      if (this.onloadend) this.onloadend();
+    });
+  }
+}
 
 // Patch global scope to imitate browser environment.
 global.window = global;
-global.Blob = Blob;
 global.FileReader = FileReader;
-global.THREE = THREE;
 global.document = {
   createElement: (nodeName) => {
     if (nodeName !== 'canvas') throw new Error(`Cannot create node ${nodeName}`);
-    const canvas = new Canvas(256, 256);
     // This isn't working — currently need to avoid toBlob(), so export to embedded .gltf not .glb.
-    // canvas.toBlob = function () {
-    //   return new Blob([this.toBuffer()]);
-    // };
-    return canvas;
+    return createCanvas(256, 256);
   }
 };
-
-require('three/examples/js/exporters/GLTFExporter');
 
 const router = express.Router();
 
@@ -44,10 +57,11 @@ router.route('/output')
     const height = (table.z - table.topThickness)/100;
     const topT = table.topThickness/100;
     const legT = table.legThickness/100;
-    createTable(width, length, height, topT, legT);
-    
+    createTable(width, length, height, topT, legT)
+      .then(() => exec('sh glb2usdz.sh'))
+      .catch((err) => console.error(err));
+
     res.render('table-output', { table: req.body });
-    exec('sh glb2usdz.sh');
   });
 
 router.route('/ar')
@@ -59,19 +73,20 @@ module.exports = router;
 
 
 
-function createTable(width, length, height, topT, legT) {
+async function createTable(width, length, height, topT, legT) {
+  const { THREE, GLTFExporter } = await threeReady;
   const topColor = 0x000000;
   const legColor = 0x000000;
 
   const legPosX = (width - legT)/2;
   const legPosY = (length - legT)/2;
 
-  const topGeo = new THREE.BoxBufferGeometry(width, topT, length);
+  const topGeo = new THREE.BoxGeometry(width, topT, length);
   const topMat = new THREE.MeshStandardMaterial( { color: topColor } );
   const top = new THREE.Mesh( topGeo, topMat );
   top.position.set(0, height + topT/2, 0);
 
-  const legGeo = new THREE.BoxBufferGeometry(legT, height, legT);
+  const legGeo = new THREE.BoxGeometry(legT, height, legT);
   const legMat = new THREE.MeshStandardMaterial( {color: legColor} );
   const legHeight = height/2;
   const leg1 = new THREE.Mesh(legGeo, legMat);
@@ -86,13 +101,9 @@ function createTable(width, length, height, topT, legT) {
   const table = new THREE.Object3D();
   table.add(top,leg1,leg2,leg3,leg4);
 
-  const exporter = new THREE.GLTFExporter();
-  exporter.parse(table, (gltf) => {
-    gltf = JSON.stringify(gltf);
-    fs.writeFile('model.gltf', gltf, (err) => {
-      if (err) throw err;
-      console.log('file saved!');
-    });
-  }, {'binary': false});
+  const exporter = new GLTFExporter();
+  const gltf = await exporter.parseAsync(table, { binary: false });
+  await fs.promises.writeFile('model.gltf', JSON.stringify(gltf));
+  console.log('file saved!');
 
 }
